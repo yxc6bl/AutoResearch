@@ -5,9 +5,7 @@
 封装 paper/generate_paper.py 的调用（subprocess），把本次论文产物路径写入
 MemoryStore 的 project 命名空间（"paper"）。
 
-预留 style_profile 读取接口：组员完成风格蒸馏后，将 style 画像写入 MemoryStore
-的 style 命名空间（"profile"），届时本 agent 读取并透传给 generate_paper 以
-实现「反 AI 腔 / 像人写」（需 generate_paper 增加 --style-json 支持，TODO）。
+写作子进程继承本地身份和项目，在每次模型调用时重新读取有效画像。
 """
 from __future__ import annotations
 

@@ -49,6 +49,7 @@ from paper.lit_material import normalize_gist  # noqa: E402
 # 统一走共享 LLM 客户端：自带网关握手探测（识别 401/限流）、指数退避重试、全局节流与熔断器；
 # 因此本模块的散文写作在网关不可用/被限流时会干净地返回 {}，由 main() 自动降级为 _fallback_sections。
 from engine import llm_client as LLM  # noqa: E402
+from engine import personal  # noqa: E402
 
 
 # ── 基础工具 ──────────────────────────────────────────────────────
@@ -972,7 +973,7 @@ def _llm_json(client, model, extra, prompt, temperature=0.3):
     """调用 LLM 并尽量解析出 JSON（参数适配交给统一兼容层）。"""
     from engine.llm_client import create_chat
     r = create_chat(client, model, extra,
-                    [{"role": "system", "content": WRITER_SYSTEM},
+                    [{"role": "system", "content": _writer(prompt)},
                      {"role": "user", "content": prompt}],
                     temperature=temperature, max_tokens=32768, timeout=120)
     text = r.choices[0].message.content or ""
@@ -987,13 +988,15 @@ def _llm_json(client, model, extra, prompt, temperature=0.3):
         return {}
 
 
+_DEFAULT_PROSE = """3. 不得写空话套话（如"具有重要意义""被广泛采用""值得进一步研究""综上所述""总而言之""值得注意的是""需要指出的是""不难看出""近年来受到广泛关注""随着…的发展"），每句话都要承载具体信息（具体数字、具体方法、具体机制）；严禁用段首连接词起句。
+4. 用中文书面语，段落必须由 3-5 句组成，句子之间靠因果、递进、对比自然衔接，长短句搭配；严禁单句成段，严禁罗列式短句堆砌。"""
+
 WRITER_SYSTEM = """你是一位严谨的中文学术论文写作者，只做一件事：基于给定的【真实素材】撰写论文文字。
 
 铁律（违反即不合格）：
 1. 只能使用素材中出现的数值、方法名、数据集名、文献、结论。**不得引入任何素材以外的数字、文献、方法或事实**。
 2. 不得夸大。若某个命题素材不支持，就明说"证据不足/未获支持"，不得粉饰。
-3. 不得写空话套话（如"具有重要意义""被广泛采用""值得进一步研究""综上所述""总而言之""值得注意的是""需要指出的是""不难看出""近年来受到广泛关注""随着…的发展"），每句话都要承载具体信息（具体数字、具体方法、具体机制）；严禁用段首连接词起句。
-4. 用中文书面语，段落必须由 3-5 句组成，句子之间靠因果、递进、对比自然衔接，长短句搭配；严禁单句成段，严禁罗列式短句堆砌。语言一致性铁律：除（a）约定字段 abstract_en 按要求写英文摘要、（b）参考文献原文（作者、标题、刊名须保留英文，不得翻译）之外，所有正文、本章小结、章节叙述一律使用中文书面语；绪论、背景、国内外研究现状等叙述性章节尤其不得出现整段英文。
+""" + _DEFAULT_PROSE + """语言一致性铁律：除（a）约定字段 abstract_en 按要求写英文摘要、（b）参考文献原文（作者、标题、刊名须保留英文，不得翻译）之外，所有正文、本章小结、章节叙述一律使用中文书面语；绪论、背景、国内外研究现状等叙述性章节尤其不得出现整段英文。
 5. 严格按要求的 JSON 键输出，不要输出 JSON 以外的任何内容。
 6. 正文只写本章的论证内容，绝对不要在正文中写「本章小结」（分章小结由系统统一注入到章末）；若某章确有局限需要点明，请融入正文论述，不要单独成段小结。
 7. 篇幅铁律（本科毕业设计正文须达 3 万字，每章都要有可查的论证层次，篇幅不足是严重缺陷）：各章必须充分展开论述，禁止写成要点式或浓缩版。各章最低字数——绪论≥2400、国内外研究现状≥3200、研究方法≥2600、实验设置与数据≥2000、实验结果与分析≥3200、深入分析与假设检验≥3000、讨论≥2600、结论与展望≥1600。字数以汉字计，务必逐章核对；若写完发现自己只达一半，继续展开而不是收尾。每一论点都要配具体数字、机理解释或与前人工作的对比来撑开篇幅；严禁为凑字数写空话套话（如“具有重要意义”“值得进一步研究”“近年来受到广泛关注”等无信息量表述）。
@@ -1004,7 +1007,20 @@ WRITER_SYSTEM = """你是一位严谨的中文学术论文写作者，只做一�
 12. 转述文献的句子**到概要为止，后面不许再接从句**。实测被反复判编造的，全是同一个结构：先把概要转述对了，再用一个逗号接上概要里没有的东西。三种典型接法都要避免：（a）机制延伸——"文献[7]…特征重要性[7]，其流程把特征选择步骤的方差也计入重要性估计"，概要只说"结合交叉验证进行特征选择"；（b）否定延伸——"文献[50]是…综述，未就回归任务的强基线归属给出排序"，一句话概要根本不含"它没做什么"，这种断言无法核验；（c）标题级外推——"文献[26]…该文只提供了这一研究对象"，[26] 只有题名。正确写法是把延伸部分的主语换成"本文"：先写"文献[7]把梯度提升树的特征重要性计算与交叉验证式特征选择放在同一个流程里考察"，再另起一句"本文的两两秩相关均值 0.6857 很可能高估了…"。免责声明同样是延伸（"本文的秩相关结论不归到该文名下"仍被算作对该文的结论性描述），正确做法是不提，直接写本文自己的实测。
 """
 
-WRITER_SYSTEM += STYLE_RULES
+def _writer(task, base=WRITER_SYSTEM):
+    if personal.has_profile():
+        base = base.replace(_DEFAULT_PROSE, "3. 每段应有具体论据或解释。\n4. 按画像组织语句和衔接段落。")
+    return base + personal.prompt(task, writing=True, defaults=STYLE_RULES)
+
+
+def _paragraph_rule():
+    return "按论证需要分段" if personal.has_profile() else "由 3-5 段构成，每段 3-5 句"
+
+
+def _finish_prose(text):
+    if personal.has_profile():
+        return text
+    return _strip_cliche(_merge_short_paragraphs(text))
 
 
 def _feedback_lessons() -> str:
@@ -1945,9 +1961,9 @@ def llm_write_summaries(spec, exp, refs, analysis, best_method, best_value_str, 
         return {}
     prompt = f"""{facts}
 
-请基于以上真实素材，为以下各章分别撰写一段「本章小结」（每章 3-4 句、独立成段：
+请基于以上真实素材，为以下各章分别撰写一段「本章小结」（{'' if personal.has_profile() else '每章 3-4 句、'}独立成段：
 先归纳本章核心工作与结论，再指出本章工作的相关局限，最后铺垫后续章节；须为连贯段落，
-严禁单句成段，严禁与正文重复，严禁引入素材以外的数字或事实）。输出 JSON：
+{'' if personal.has_profile() else '严禁单句成段，'}严禁与正文重复，严禁引入素材以外的数字或事实）。输出 JSON：
 
 {{"s_intro": "绪论本章小结",
   "s_related": "国内外研究现状本章小结",
@@ -1985,7 +2001,7 @@ def _llm_json_until(prompt: str, keys: tuple, system: str, temperature: float = 
     got: dict = {}
     for i in range(max(1, attempts)):
         try:
-            r = LLM.chat_json(prompt, system=system, temperature=temperature,
+            r = LLM.chat_json(prompt, system=_writer(" ".join(keys) + prompt, system), temperature=temperature,
                               max_tokens=max_tokens)
         except Exception as e:  # noqa: BLE001
             r = {}
@@ -2018,6 +2034,7 @@ def _en_only(text: str) -> str:
         fixed = LLM.chat_text(
             "把下面这段英文摘要改写成纯英文：不得出现任何中文汉字，"
             "原有数据与信息一字不改，只输出改写后的英文段落。\n\n" + text,
+            system=_writer("英文摘要" + text, LLM.FACT_FIRST_SYSTEM),
             temperature=0.2, max_tokens=4096, timeout=180)
         fixed = (fixed or "").strip()
         return fixed if fixed and not re.search(r"[\u4e00-\u9fff]", fixed) else stripped
@@ -2063,7 +2080,7 @@ def _llm_extend(facts: str, already: str, brief: str, min_chars: int,
 
 要求：
 - 直接输出正文，不要写章标题、小节标题、「接上文」「此外」这类过渡语开头；
-- 不少于 {min_chars} 字，由 3-5 段构成，每段 3-5 句，句间靠因果/递进/对比衔接；
+- 不少于 {min_chars} 字，{_paragraph_rule()}，句间靠因果/递进/对比衔接；
 - {_ref}与前文形成递进：或把前文结论往前推一步，或提出前文没覆盖的反面证据与条件限制；
 - 不得与前文重复论点，不得重复前文已用过的数字组合方式；不得出现空话套话。
 
@@ -2073,7 +2090,7 @@ def _llm_extend(facts: str, already: str, brief: str, min_chars: int,
     seg = ""
     for attempt in range(2):
         try:
-            seg = LLM.chat_text(prompt, system=WRITER_SYSTEM,
+            seg = LLM.chat_text(prompt, system=_writer(brief + prompt),
                                 temperature=0.35, max_tokens=4096, timeout=180).strip()
         except Exception as e:  # noqa: BLE001
             print(f"[generate_paper] {label} 补写调用异常（第 {attempt + 1} 次）："
@@ -2346,11 +2363,11 @@ def llm_write_sections(spec, hyp, exp, refs, analysis, best_method, best_value, 
 (1) 为什么最优方法会赢——从机理上解释（模型的归纳偏置、正则化、距离度量、特征降维等如何与该数据特性相互作用），必须落到具体数字，并引用第 5.1 节对比表中最优与次优方法的具体差值；若素材给出了「特征重要性（按绝对值从高到低排序）」，必须严格以该排序为准叙述真正权重最高的特征，严禁把排名靠后的中等权重特征说成「具有极高权重」「主导决策边界」，也严禁编造素材中不存在的特征名或数值；
 (2) 它在哪里失败——若能引用逐类指标 / 混淆矩阵中表现最差的具体类别名称及其数值就引用并指出错误系统性来源；若素材未提供逐类指标或混淆矩阵，就如实说明“本实验未采集逐类明细”，不要编造；
 (3) {stability_instr}
-不少于 1200 字，由 3-5 段构成，每段 3-5 句。"""
+不少于 1200 字，{_paragraph_rule()}。"""
     _deep = ""
     for _try in range(2):
         try:
-            _deep = LLM.chat_text(p2b, system=WRITER_SYSTEM, temperature=0.35,
+            _deep = LLM.chat_text(p2b, system=_writer("深入分析" + p2b), temperature=0.35,
                                   max_tokens=4096, timeout=180).strip()
         except Exception as e:  # noqa: BLE001
             print(f"[generate_paper] 深入分析写作异常（第 {_try + 1} 次）："
@@ -3374,10 +3391,7 @@ def main() -> int:
             _fix_seed_range_scope(
                 _fix_protocol_claims(_fix_sample_scale(paper, analysis), analysis), analysis))
 
-    # ── 反 AI 腔后处理：合并 / 折行单行短段，压低单句成段比例 ──
-    paper = _merge_short_paragraphs(paper)
-    # 删除段首套话连接词（综上所述 / 总而言之 / 值得注意的是 …）
-    paper = _strip_cliche(paper)
+    paper = _finish_prose(paper)
 
     out_md = base / "06_paper" / "paper_full.md"
     out_md.parent.mkdir(parents=True, exist_ok=True)
@@ -3487,7 +3501,7 @@ def _generate_and_insert_summaries(paper: str, chapters: list[dict], spec: dict,
               f"归纳该章核心工作并指出对后文的铺垫，禁止与正文重复、禁止编造。\n"
               f"输出 JSON，键为章节逻辑名：{json.dumps(keys, ensure_ascii=False)}")
         try:
-            _r = LLM.chat_json(_p, system=WRITER_SYSTEM + STYLE_RULES,
+            _r = LLM.chat_json(_p, system=_writer(_p),
                                temperature=0.3, max_tokens=2048)
             if isinstance(_r, dict):
                 summaries = {k: str(v).strip() for k, v in _r.items()
@@ -3505,8 +3519,7 @@ def _finalize_paper(base: Path, paper: str, args, meta: dict,
     """共享收尾：防重复小结 → 生成并插入章节小结 → 反 AI 腔 → 写 md/docx/WRITE_STATUS。"""
     paper = _strip_inline_summaries(paper)
     paper = _generate_and_insert_summaries(paper, chapters, spec, facts, paper_type)
-    paper = _merge_short_paragraphs(paper)
-    paper = _strip_cliche(paper)
+    paper = _finish_prose(paper)
 
     out_md = base / "06_paper" / "paper_full.md"
     out_md.parent.mkdir(parents=True, exist_ok=True)
@@ -3758,7 +3771,7 @@ def _write_batches(paper_type: str, facts: str, retries: int = 1,
             try:
                 r = LLM.chat_json(
                     prompt,
-                    system=WRITER_SYSTEM + STYLE_RULES,
+                    system=_writer(batch["prompt"] + prompt),
                     temperature=batch.get("temperature", 0.3),
                     max_tokens=batch.get("max_tokens", 4096),
                 )

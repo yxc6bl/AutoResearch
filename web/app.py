@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent          # AutoResearch/
 sys.path.insert(0, str(ROOT))
 
 from web.render import collect_result, find_paper_dir, verdict_to_html  # noqa: E402
+from engine import personal
 
 # 发布到云端时由启动环境注入；默认 0.0.0.0 允许外部访问，本地调试可设 WEB_HOST=127.0.0.1
 HOST = os.environ.get("WEB_HOST", "0.0.0.0")
@@ -48,7 +49,7 @@ def _next_id() -> str:
 
 
 def _session_task(sid: str):
-    out = ROOT / "out" / "_sessions" / sid / "run"
+    out = personal.session_root(ROOT / "out" / "_sessions") / sid / "run"
     with _lock:
         for tid, task in reversed(list(TASKS.items())):
             if task.get("out_dir") == str(out):
@@ -133,6 +134,10 @@ def run_pipeline(task_id: str, mode: str, topic: str, dataset: str, rounds: int,
     # 仅注入本次运行所需环境变量；各模块的 .env 加载一律用 setdefault，
     # 因此这里给的值优先于 .env，能干净地切到任意 OpenAI 兼容端点。
     env = os.environ.copy()
+    env["AR_TOPIC"] = topic[:500]
+    session = TASKS.get(task_id, {}).get("session_id") or task_id
+    if session == task_id:
+        personal.record(session, "user", topic)
     # Windows pipe output otherwise uses the locale (often GBK), while the
     # parent decodes UTF-8. Keep this explicit even if the host overrides it.
     env["PYTHONIOENCODING"] = "utf-8"
@@ -195,6 +200,16 @@ def run_pipeline(task_id: str, mode: str, topic: str, dataset: str, rounds: int,
             sid = task.get("session_id")
             state = task.get("status")
             error = str(task.get("error") or "")
+        if state in ("done", "failed"):
+            result = {"status": state, "topic": topic, "output": str(out_dir.name)}
+            experiment = out_dir / "03_experiment.json"
+            if state == "done" and experiment.exists():
+                try:
+                    exp = json.loads(experiment.read_text(encoding="utf-8"))
+                    result.update({k: exp[k] for k in ("best_method","best_value","metric") if k in exp})
+                except (ValueError, OSError) as exc:
+                    print("[personal] 读取实验摘要失败", type(exc).__name__)
+            personal.record(session, "result", result, task_id)
         if sid and state in ("done", "failed"):
             from engine import assistant as AS
             AS.finish_run(sid, state, out_dir.relative_to(ROOT).as_posix(), error)
@@ -213,7 +228,7 @@ def _recent_runs(limit: int = 9) -> list[dict]:
     """扫描工程根下的产物的最新动态，供网页「最近产物」一键打开。"""
     cands: list[tuple[float, Path, Path]] = []
     roots = [p for p in ROOT.glob("out_*") if p.is_dir() and p.name != "out_web"]
-    roots += [p for p in (ROOT / "out_web").glob("task_*") if p.is_dir()]
+    roots += [p for p in personal.session_root(ROOT / "out_web").glob("task_*") if p.is_dir()]
     demo = ROOT / "demo_results"
     if demo.is_dir():
         roots += [p for p in demo.glob("*") if p.is_dir()]
@@ -307,6 +322,24 @@ def _provider_config(data: dict) -> tuple[str | None, str | None, str | None, st
 
 
 class Handler(BaseHTTPRequestHandler):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # A browser must not drive the local user's sessions or choose a model
+        # endpoint on their behalf when this server also listens on the LAN.
+        host = self.headers.get("Host", "")
+        local = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
+        if (self.client_address[0] == "127.0.0.1" and host in local
+                and self.headers.get("Origin", "http://" + host) == "http://" + host
+                and self.headers.get("Sec-Fetch-Site") not in ("cross-site", "same-site")):
+            return True
+        if personal.home().exists():
+            cfg = personal.store(True).config()
+            if cfg.get("memory") == "1" or cfg.get("style") == "1":
+                self.send_error(403, "Personalized sessions are local only")
+                return False
+        return True
+
     def _chris_proxy(self):
         def send(code, data, ctype):
             try:
@@ -356,7 +389,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        if self.path.startswith("/api/personal"):
+            self.send_header("Cache-Control", "no-store")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -373,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             d = d.resolve()
             root = ROOT.resolve()
-            if d != root and root not in d.parents:
+            if not personal.visible(root, d):
                 return None
         except Exception:
             return None
@@ -451,6 +487,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (ROOT / 'web' / path[1:]).read_bytes(), ctype + '; charset=utf-8')
             return
 
+        if path == "/personal":
+            self._send(200, (ROOT / "web/personal.html").read_bytes(), "text/html; charset=utf-8",
+                       {"X-Frame-Options": "DENY"})
+            return
         if path == "/" or path == "/index.html":
             html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8",
@@ -610,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
             rel = qs.get("path", [""])[0]
             fp = (ROOT / rel).resolve()
             root = ROOT.resolve()
-            if fp != root and root not in fp.parents:
+            if not personal.visible(root, fp):
                 self._send(403, b"forbidden")
                 return
             if not fp.is_file():
@@ -641,7 +681,7 @@ class Handler(BaseHTTPRequestHandler):
             rel = urllib.parse.parse_qs(parsed.query).get("path", [""])[0]
             fp = (ROOT / rel).resolve()
             root = ROOT.resolve()
-            if fp != root and root not in fp.parents:
+            if not personal.visible(root, fp):
                 self.send_response(403)
             elif not fp.is_file():
                 self.send_response(404)
@@ -753,7 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                 bits.append("主指标：" + str(plan["metric"]))
             topic = "；".join(b for b in bits if b)[:500] or "研究任务"
             tid = _next_id()
-            out = ROOT / "out" / "_sessions" / sid / "run"
+            out = AS._dir(sid) / "run"
             with _lock:
                 TASKS[tid] = {"status": "running", "log": [], "out_dir": str(out), "proc": None,
                               "started_at": time.time(), "source": "collab", "session_id": sid}
@@ -784,6 +824,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": f"未知会话操作：{action}"}, 404)
 
     def do_POST(self):
+        if self.path == "/api/personal":
+            from web.personal import handle
+            return handle(self)
         if urllib.parse.urlsplit(self.path).path.startswith('/api/chris/'):
             self._chris_proxy()
             return
@@ -879,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
                     data_b64 = data_b64.split(",", 1)[1]
                 blob = base64.b64decode(data_b64)
                 suffix = ".xlsx" if data_filename.lower().endswith((".xlsx", ".xls")) else ".csv"
-                out_dir = ROOT / "out_web" / "_uploads"
+                out_dir = personal.session_root(ROOT / "out_web") / "_uploads"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 fpath = out_dir / f"upload_{_next_id()}{suffix}"
                 fpath.write_bytes(blob)
@@ -889,7 +932,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
         tid = _next_id()
-        out_dir = ROOT / "out_web" / tid
+        out_dir = personal.session_root(ROOT / "out_web") / tid
         out_dir.mkdir(parents=True, exist_ok=True)
         log_head = f"[server] 启动流水线：mode={mode} topic={topic} paper_type={paper_type}"
         if base_url:
@@ -928,6 +971,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    from engine.llm_client import _load_dotenv
+    from personalization.hindsight import worker
+    _load_dotenv()
+    worker(personal.store)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"AutoResearch 网页界面已启动： http://{HOST}:{PORT}")
     print(f"工程目录： {ROOT}")

@@ -13,6 +13,12 @@
   const brand = host.querySelector('.brand-row');
   if (brand) brand.after(switcher);
   else host.prepend(switcher);
+  const personal = document.createElement('a');
+  personal.href = '/personal';
+  personal.className = 'mode-option';
+  personal.textContent = '个性化设置';
+  personal.style.cssText = 'color:inherit;text-decoration:none;font-size:13px;padding:7px 12px';
+  switcher.after(personal);
   function navigate(url) {
     try { localStorage.setItem('ar.theme', document.documentElement.dataset.theme || localStorage.getItem('ar.theme') || 'light'); } catch (_) {}
     try { sessionStorage.setItem('ar.lastPage', location.href); } catch (_) {}

@@ -36,7 +36,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-SESSION_ROOT = ROOT / "out" / "_sessions"
+from engine import personal
+SESSION_ROOT = personal.session_root(ROOT / "out" / "_sessions")
 SCHEMA = "assistant-session/v1"
 
 STATES = ("collecting", "planning", "awaiting", "running", "done")
@@ -189,13 +190,16 @@ def _write(p: Path, obj):
 
 def create(topic: str = "") -> dict:
     """新建一个协作会话。"""
-    sid = "s" + hashlib.sha1((topic + _now()).encode("utf-8")).hexdigest()[:10]
+    import secrets
+    sid = "s" + secrets.token_hex(5)
     d = _dir(sid)
     d.mkdir(parents=True, exist_ok=True)
     st = {"id": sid, "state": "collecting", "created": _now(), "updated": _now(),
           "topic": topic, "dialog": [], "plan_hash": "", "out_dir": ""}
     _write(d / "state.json", st)
     _write(d / "dialog.json", {"messages": []})
+    if topic:
+        personal.record(sid, "user", topic, "topic")
     return {"id": sid, "state": "collecting",
             "greeting": "说下你想研究什么方向？我会先跟你把问题、数据、方法聊清楚，"
                         "再给你一份计划——你批准了我才开跑。"}
@@ -285,7 +289,7 @@ def _force_draft(st: dict, messages: list) -> tuple[dict, list]:
     无论哪条路，凡不是用户明确说过的字段都要记账——审批的人要看得见。
     """
     said = "\n".join(f"用户：{m.get('content')}" for m in messages if m.get("role") == "user")
-    obj, _err = _chat(_FORCE_PLAN_SYSTEM, "对话如下：\n" + said, max_tokens=4096)
+    obj, _err = _chat(_FORCE_PLAN_SYSTEM, personal.prompt(said) + "对话如下：\n" + said, max_tokens=4096)
 
     draft: dict = {}
     notes: list[str] = []
@@ -329,6 +333,7 @@ def send(sid: str, message: str) -> dict:
     dialog = _read(d / "dialog.json", {"messages": []})
     dialog["messages"].append({"role": "user", "content": message, "ts": _now()})
     _write(d / "dialog.json", dialog)  # 切页时也能回看已提交的消息
+    event = personal.record(sid, "user", message, str(len(dialog["messages"])))
 
     asked = _asked_rounds(dialog["messages"])       # 本轮之前已经问过几轮
     wants_plan = bool(_FORCE_RE.search(message))
@@ -336,7 +341,8 @@ def send(sid: str, message: str) -> dict:
 
     history = "\n".join(f"{'用户' if m['role']=='user' else '助理'}：{m['content']}"
                         for m in dialog["messages"][-12:])
-    obj, err = _chat(CHAT_SYSTEM, "以下是目前的对话：\n" + history + "\n\n请给出下一步 JSON。")
+    prior = personal.prompt(message + " " + st.get("topic",""), exclude=event)
+    obj, err = _chat(CHAT_SYSTEM, prior + "以下是目前的对话：\n" + history + "\n\n请给出下一步 JSON。")
 
     if obj and obj.get("ready"):
         st["state"] = "planning"
@@ -383,6 +389,7 @@ def send(sid: str, message: str) -> dict:
                                "ts": _now()})
     st["updated"] = _now()
     _write(d / "dialog.json", dialog)
+    personal.record(sid, "assistant", reply, str(len(dialog["messages"])))
     _write(d / "state.json", st)
     return reply
 
@@ -405,7 +412,8 @@ def build_plan(sid: str) -> dict:
 
     obj, err = ({}, "")
     if not complete:
-        obj, err = _chat(PLAN_SYSTEM, "需求如下：\n" + json.dumps(draft, ensure_ascii=False),
+        prior = personal.prompt(st.get("topic","") + json.dumps(draft, ensure_ascii=False))
+        obj, err = _chat(PLAN_SYSTEM, prior + "需求如下：\n" + json.dumps(draft, ensure_ascii=False),
                          max_tokens=12288)
 
     if obj and obj.get("objective"):
@@ -462,6 +470,7 @@ def build_plan(sid: str) -> dict:
         encoding="utf-8")
     st["state"] = "awaiting"
     st["plan_hash"] = digest
+    personal.record(sid, "draft", {"plan": plan, "provenance": provenance}, digest)
     st["updated"] = _now()
     _write(d / "state.json", st)
     return {"state": "awaiting", "plan": plan, "sha256": digest,
@@ -516,6 +525,7 @@ def approve(sid: str, note: str = "") -> dict:
     st["state"] = "running"
     st["approved_at"] = _now()
     st["approval_note"] = note[:300]
+    personal.record(sid, "approved", {"plan": plan, "note": note}, digest)
     st["updated"] = _now()
     _write(d / "state.json", st)
     return {"state": "running", "plan": plan, "approval_note": note,
@@ -528,7 +538,9 @@ def revise(sid: str, instruction: str) -> dict:
     st = _read(d / "state.json", None)
     if not st or st["state"] != "awaiting":
         return {"error": "没有待修改的计划"}
-    obj, err = _chat(PLAN_SYSTEM, "原计划：\n" + json.dumps(st.get("draft") or {}, ensure_ascii=False)
+    event = personal.record(sid, "revision", instruction, st.get("plan_hash","") + instruction)
+    prior = personal.prompt(instruction + " " + st.get("topic",""), exclude=event)
+    obj, err = _chat(PLAN_SYSTEM, prior + "原计划：\n" + json.dumps(st.get("draft") or {}, ensure_ascii=False)
                      + "\n\n用户修改意见：" + instruction + "\n\n输出修订后的计划 JSON。",
                      max_tokens=12288)
     if obj:

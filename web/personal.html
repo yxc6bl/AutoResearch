@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>个性化设置 · AutoResearch</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7f8;color:#202d38;font:15px/1.65 system-ui,sans-serif}
+main{max-width:880px;margin:auto;padding:32px 16px 90px}h1{font-size:26px;margin:20px 0 0}h2{font-size:18px;margin:0 0 12px}
+section{background:white;border:1px solid #dde4e8;border-radius:16px;padding:22px;margin:20px 0}
+p,small,summary{color:#536676;overflow-wrap:anywhere}a{color:#12685f}
+input,select,textarea,button{font:inherit;color:inherit;border:1px solid #ccd7db;border-radius:8px;padding:7px 10px;max-width:100%;background:white}
+button,summary{cursor:pointer}button:hover{background:#e4f3f1}button.primary{background:#15635b;color:white}
+textarea,pre{width:100%;white-space:pre-wrap;overflow-wrap:anywhere}textarea{display:block;margin:12px 0}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}label{display:flex;gap:6px;align-items:center}
+article{border-top:1px solid #edf0f2;padding:10px 0}article button{font-size:13px;margin-left:8px}
+#notice{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#203444;color:white;border-radius:10px;padding:9px 16px;z-index:1}
+#notice:empty{display:none}#alpha{width:6em}#who{color:#14635a}input[type=checkbox]{accent-color:#14635a;width:17px;height:17px}
+</style>
+<main>
+<a href="/">← 自动研究</a>　<a href="/collab">科研助理</a>
+<h1>个性化设置</h1><div id="who"></div>
+<section><h2>基础个性化能力</h2>
+<div class="row"><label><input type="checkbox" id="memory">项目记忆与原话检索</label>
+<label>时间权重<input id="alpha" type="number" min="0" max="1" step=".05"></label>
+<label><input id="style" type="checkbox">写作使用个人画像</label></div>
+<p>开启后，本机按用户和项目存储新记录。相关历史、画像与少量样例会随任务发送给配置的写作或对话模型。关闭后保留数据。</p>
+<div class="row"><label>增强记忆<select id="mode"><option value="off">不启用</option><option value="api">连接已有 API 服务</option><option value="slim">本地部署 Slim</option><option value="full">本地部署 Full</option></select></label>
+<button class="primary" id="save">保存设置</button></div>
+<details><summary>管理 Hindsight 服务与历史同步</summary>
+<p>已有服务请设置 HINDSIGHT_URL 和可选的 HINDSIGHT_API_KEY。推荐本地 Slim，首次部署会下载依赖和模型。记忆归纳需要推理模型，可能向模型提供方发送内容。先保存模式，再启动服务。</p>
+<label><input type="checkbox" id="chunks">本次启动只做分块检索（无需语言模型，不归纳事实）</label>
+<div class="row"><button id="start">安装并启动</button><button id="restart">重启</button><button id="stop">停止并保留数据</button><button id="health">查看状态</button><button id="backfill">导入已有历史</button></div>
+<div id="status"></div><small id="queue"></small></details></section>
+<section><h2>研究记忆</h2>
+<p>在科研助理里试试“记住：评价指标：葡萄酒分类优先准确率”。之后用“纠正：评价指标：……”更新同一项。删除仅作用于记忆库，原会话和科研产物仍保留。</p>
+<div class="row"><input id="query" placeholder="输入研究主题或改写要求"><button id="preview">预览写作上下文</button></div><pre id="context"></pre>
+<details><summary>查看原始事件与修订历史</summary><div id="events"></div><div class="row"><button id="prev">上一页</button><button id="next">下一页</button></div></details></section>
+<section><h2>历史文章</h2>
+<p>只从标记为本人的文章中提取文风。支持 UTF-8 TXT、Markdown、DOCX 和文本 PDF。</p>
+<div class="row"><select id="author"><option>本人</option><option>合著</option><option>他人</option></select><select id="kind"><option>论文</option><option>报告</option><option>其他文章</option></select>
+<input type="file" multiple accept=".txt,.md,.markdown,.docx,.pdf" id="files"></div>
+<input id="title" placeholder="粘贴文本的标题或来源"><textarea id="body" rows="4" placeholder="也可以直接粘贴正文"></textarea>
+<button id="import">导入文章</button><div id="articles"></div></section>
+<section><h2>文风画像</h2>
+<p>提取会把本人文章片段发送给服务端配置的模型。可编辑 trait 和 task，id 与 quote 对应文章编号和逐字引文。手动增加特征可只填 trait。</p>
+<button id="distill" class="primary">提取或更新画像</button>
+<textarea id="traits" rows="10" spellcheck="false"></textarea>
+<div class="row"><button id="profile">保存编辑</button><button id="clear">删除画像</button></div></section>
+<div role="status" id="notice"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let offset=0,timer;
+async function api(op,data={}){
+ const res=await fetch('/api/personal',{method:'POST',headers:{'Content-Type':'application/json','X-Personal':'1'},body:JSON.stringify({op,offset,...data})});
+ const value=await res.json(); if(value.error)throw Error(value.error); return value;
+}
+function notify(msg){clearTimeout(timer);$('notice').textContent=msg}
+function bind(id,fn){$(id).onclick=async()=>{
+ $(id).disabled=true;notify('处理中…');
+ try{const result=await fn();if(result?.settings)show(result);notify(result===false?'':'已完成');timer=setTimeout(()=>notify(''),2600)}
+ catch(e){notify(e.message)}finally{$(id).disabled=false}
+}}
+function row(parent,text){
+ const elem=document.createElement('article');elem.textContent=text;$(parent).append(elem);return elem;
+}
+function action(elem,id,label,fn){
+ const btn=document.createElement('button');btn.id=id;btn.textContent=label;elem.append(btn);bind(id,fn)
+}
+function show(data){
+ const cfg=data.settings;
+ $('who').textContent='本地用户 '+data.user+'　/　项目 '+data.project;
+ $('mode').value=cfg.mode||'off';$('memory').checked=cfg.memory==='1';$('style').checked=cfg.style==='1';$('alpha').value=cfg.alpha||.25;
+ $('queue').textContent='待同步 '+data.pending+' 条 · 待清理 '+data.retired+' 个库　'+(cfg.sync_error||'');
+ $('traits').value=JSON.stringify(JSON.parse(cfg.profile||'[]'),null,2);
+ for(const id of ['events','articles','context'])$(id).replaceChildren();
+ for(const r of data.events){
+  const elem=row('events',r.ts+' · '+r.sid+' · '+r.source+(r.active?'':' · 已失效'));
+  const detail=document.createElement('details'),summary=document.createElement('summary');
+  summary.textContent=r.body.slice(0,100);detail.append(summary,document.createTextNode(r.body));elem.append(detail);
+  if(r.active)action(elem,'edit'+r.id,'纠正',()=>{const body=prompt('修订内容',r.body);return body?api('correct',{id:r.id,body}):false});
+  action(elem,'del'+r.id,'删除',()=>confirm('从本地及已同步的增强记忆库删除该记录？')?api('delete',{id:r.id}):false);
+ }
+ $('prev').disabled=!offset;$('next').disabled=data.events.length<50;
+ for(const a of data.articles){
+  const elem=row('articles',a.title+' · '+a.kind+' · '+a.author+' · '+a.size+' 字 · '+a.id);
+  action(elem,'remove'+a.id,'删除',()=>confirm('删除文章并清空画像，避免残留引用？')?api('remove',{id:a.id}):false)
+ }
+}
+bind('prev',()=>{offset-=50;return api('state')});bind('next',()=>{offset+=50;return api('state')});
+bind('save',()=>{
+ const mode=$('mode').value;
+ if(mode!=='off'&&!confirm('允许将本项目新事件、召回查询发送至所选 Hindsight 服务和它的模型提供方？历史需单独导入。'))return false;
+ return api('settings',{mode,confirm:true,memory:$('memory').checked,style:$('style').checked,alpha:Number($('alpha').value)})
+});
+for(const action of ['start','stop','restart'])bind(action,async()=>{await api('service',{action,chunks:$('chunks').checked});$('status').textContent='已提交，请稍后查看状态。'});
+bind('health',async()=>{$('status').textContent=(await api('health')).status;return api('state')});
+bind('backfill',()=>confirm('确认发送本项目有效的用户输入、已批决策、变更和结果给已配置的 Hindsight 服务及模型提供方？')?api('backfill',{confirm:true}):false);
+bind('preview',async()=>{$('context').textContent=JSON.stringify(await api('preview',{body:$('query').value}),null,2)});
+bind('import',async()=>{
+ const meta={kind:$('kind').value,author:$('author').value};
+ for(const f of $('files').files){
+  if(f.size>11000000)throw Error('单文件最大 11 MB');
+  const file=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.onerror=reject;r.readAsDataURL(f)});
+  await api('article',{...meta,title:f.name,file})
+ }
+ if($('body').value.trim())await api('article',{...meta,title:$('title').value||'直接粘贴',body:$('body').value});
+ $('files').value=$('body').value=$('title').value='';return api('state')
+});
+bind('profile',()=>api('profile',{traits:JSON.parse($('traits').value)}));
+bind('clear',()=>confirm('删除当前画像并停止引用样例？')?api('profile',{traits:[]}):false);
+bind('distill',()=>confirm('确认发送本人文章片段并用新画像覆盖旧画像？')?api('distill'):false);
+api('state').then(show).catch(e=>notify(e.message));
+</script></html>

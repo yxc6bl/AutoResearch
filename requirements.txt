@@ -1,6 +1,7 @@
 # AutoResearch 运行依赖（建议 Python 3.11）
 openai>=1.0
 python-docx>=1.1
+pypdf>=5
 
 # 核心分析引擎依赖（sklearn 后端必需；原配置文件漏装导致第三步 import numpy 崩溃）
 numpy>=1.24

@@ -87,6 +87,8 @@ def llm_client():
 def _llm_json(client, model, extra, prompt, temperature=0.2):
     """调用 LLM 并尽量解析出 JSON（参数适配交给统一兼容层）。"""
     from engine.llm_client import create_chat
+    from engine import personal
+    prompt = personal.prompt(prompt) + prompt
     r = create_chat(client, model, extra,
                     [{"role": "user", "content": prompt}],
                     temperature=temperature, max_tokens=12288, timeout=240)

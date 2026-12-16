@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = Path(__file__).resolve().parents[1]
 WEB = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from engine import personal
 TOKEN = secrets.token_urlsafe(32)
 WEB_PORT = os.environ.get("PORT") or os.environ.get("WEB_PORT") or "5000"
 ALLOWED_ORIGINS = {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost")
@@ -79,7 +80,7 @@ def output_dir(value: str) -> Path:
         rel = p.relative_to(ROOT)
     except ValueError:
         raise UserError("产物目录必须位于 AutoResearch 项目内。") from None
-    if not rel.parts or any(s.startswith(".") for s in rel.parts) or rel.parts[0] in SOURCE_DIRS:
+    if not rel.parts or not personal.visible(ROOT, p) or rel.parts[0] in SOURCE_DIRS:
         raise UserError("请选择独立的产物目录（例如 out_chris），不能使用源码目录。")
     if not rel.parts[0].startswith("out_") and not (p / "task_spec.json").is_file():
         raise UserError("新目录名称请以 out_ 开头；已有任务目录需含 task_spec.json。")
@@ -654,6 +655,7 @@ def edit_job(job, out, data):
     if not request:
         raise UserError("请输入修改要求。")
     stage = data.get("stage", "auto")
+    event_id = personal.record(out.parent.name + "/" + out.name, "request", request, job["id"])
     section, paragraph = str(data.get("section", "")), int(data.get("paragraph") or 0)
     if stage == "auto":
         route = llm_json("识别用户要修改的阶段和位置。stage 只能 spec / hypotheses / experiment / review / literature / paper。"
@@ -680,6 +682,7 @@ def edit_job(job, out, data):
         answer = llm_json("仅修改给定论文片段，保留事实、引用编号、数据与 Markdown 结构；禁止生成范围外内容。"
             "仅按实验真相源校验数字。若要求变更实验事实，请返回 error 提示重跑实验。"
             '返回 {"replacement":"修改后的片段","explanation":"说明"} 或 {"error":"原因"}。\n'
+            + personal.prompt(section + request + fragment, writing=True, exclude=event_id)
             + json.dumps({"request": request, "fragment": fragment, "experiment": facts}, ensure_ascii=False), 7000)
         if answer.get("error"):
             raise UserError(str(answer["error"]))
@@ -811,6 +814,7 @@ def apply_proposal(out: Path, ident: str):
     history.append(ident)
     write(out / ".chris/history.json", history)
     write(base / "applied.json", {"applied": True})
+    personal.record(out.parent.name + "/" + out.name, "applied", {"proposal": ident, "changes": names}, ident)
     return {"message": f"已应用 {len(names)} 个产物变更；可继续缺失阶段或撤销。"}
 
 
@@ -823,6 +827,7 @@ def undo(out: Path):
         raise UserError("应用后产物被其他任务修改；为保留新结果，不能直接撤销。")
     sync_changes(base / "before", out, load(base / "record.json")["changes"])
     write(out / ".chris/history.json", history[:-1])
+    personal.record(out.parent.name + "/" + out.name, "undo", {"proposal": history[-1]}, history[-1])
     return {"message": "已回退最近一次应用，恢复原产物与失效前的下游文件。"}
 
 
@@ -962,6 +967,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    from engine.llm_client import _load_dotenv
+    _load_dotenv()
     parser = argparse.ArgumentParser(description="Chris 文献助手服务（为主页面提供原生组件和 API）")
     parser.add_argument("--port", type=int, default=5078)
     parser.add_argument("--web-origin", action="append", default=[],

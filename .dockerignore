@@ -1,5 +1,8 @@
 # 不把密钥与本地产物烤进镜像
 .env
+.venv/
+.workbuddy/
+out/
 .env.*
 *.env
 
