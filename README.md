@@ -36,6 +36,8 @@ python auto_research.py run --spec engine/tasks/proof/wine_sklearn_spec.json --o
 
 ## 网页界面
 
+想让科研助理记住项目偏好，或让论文沿用自己的写法，请将 `WEB_HOST` 设为 `127.0.0.1`，启动后从侧栏打开「个性化设置」。这些功能默认关闭。基础记忆无需安装 Hindsight，详见[个性化使用指南](docs/personalization.md)。
+
 零第三方依赖（只用标准库），起一个本地服务就能用：
 
 ```bash
